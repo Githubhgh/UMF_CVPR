@@ -62,7 +62,7 @@ class InterHumanDataset(data.Dataset):
         elif mode == 'test':
             opt = get_config(dataset_cfg_path).interhuman_test.clone()
         elif mode == 'val':
-            opt = get_config(dataset_cfg_path).interhuman_test.clone()
+            opt = get_config(dataset_cfg_path).interhuman_val.clone()
 
         if data_root:
             opt.defrost()
@@ -98,7 +98,7 @@ class InterHumanDataset(data.Dataset):
             if 'debug' in os.environ.get('UMF'):
                 data_list = open(os.path.join(opt.DATA_ROOT, "train_debug.txt"), "r").readlines()
         elif self.opt.MODE == "val":
-            data_list = read_data_list(os.path.join(opt.DATA_ROOT, "test.txt"))
+            data_list = read_data_list(os.path.join(opt.DATA_ROOT, "val.txt"))
         elif self.opt.MODE == "test":
             data_list = read_data_list(os.path.join(opt.DATA_ROOT, "test.txt"))
             # if 'debug' in os.environ.get('UMF'):

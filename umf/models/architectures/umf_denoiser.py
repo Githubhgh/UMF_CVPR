@@ -38,6 +38,8 @@ class UmfDenoiser(nn.Module):
                  is_controlnet: bool = False,
                  hidden_dim: Optional[int] = None,
                  dh_depth: int = 0,
+                 frame_count_cond: bool = False,
+                 scene_xattn: bool = False,
                  **kwargs) -> None:
 
         super().__init__()
@@ -90,6 +92,14 @@ class UmfDenoiser(nn.Module):
         else:
             raise TypeError(f"condition type {self.condition} not supported")
 
+        # motion-length condition
+        self.frame_count_cond = bool(frame_count_cond)
+        if self.frame_count_cond:
+            self.frame_count_proj = Timesteps(text_encoded_dim, flip_sin_to_cos, freq_shift)
+            self.frame_count_embedding = TimestepEmbedding(text_encoded_dim, self.latent_dim)
+            nn.init.zeros_(self.frame_count_embedding.linear_2.weight)
+            nn.init.zeros_(self.frame_count_embedding.linear_2.bias)
+
         if self.pe_type == "actor":
             self.query_pos = PositionalEncoding(self.latent_dim, dropout)
             self.mem_pos = PositionalEncoding(self.latent_dim, dropout)
@@ -132,6 +142,21 @@ class UmfDenoiser(nn.Module):
                 self.expert_ih_blocks,  self.expert_ih_norm  = _make_expert(self.dh_depth)
         else:
             raise ValueError(f"Not supported architechure{self.arch}!")
+
+        # scene memory
+        self.scene_xattn = bool(scene_xattn)
+        if self.scene_xattn:
+            with torch.random.fork_rng(devices=[]):
+                torch.manual_seed(20261127)
+                zd, sd = latent_dim[-1] // 2, 256
+                self.scene_in = nn.Linear(zd, sd)
+                self.scene_idx = nn.Parameter(torch.randn(16, sd) * 0.02)
+                self.scene_enc = nn.TransformerEncoder(nn.TransformerEncoderLayer(sd, 4, 512, dropout, activation='gelu', batch_first=True,
+                                                                                  norm_first=True), 2, enable_nested_tensor=False)
+                self.scene_norm = nn.LayerNorm(sd)
+                self.scene_qnorm = nn.LayerNorm(self.latent_dim)
+                self.scene_attn = nn.MultiheadAttention(self.latent_dim, num_heads, dropout=dropout, kdim=sd, vdim=sd)
+                nn.init.zeros_(self.scene_attn.out_proj.weight); nn.init.zeros_(self.scene_attn.out_proj.bias)
         
         self.is_controlnet = is_controlnet
         def zero_module(module):
@@ -160,11 +185,20 @@ class UmfDenoiser(nn.Module):
                 timestep_cond: Optional[torch.Tensor] = None,
                 controlnet_cond: Optional[torch.Tensor] = None,
                 controlnet_residuals: Optional[list[torch.Tensor]] = None,
-                dataset_type: str = 't2m'):
+                dataset_type: str = 't2m',
+                frame_count=None,
+                scene_z=None):
         # 0.  dimension matching
         # sample [latent_dim[0], batch_size, latent_dim] <= [batch_size, latent_dim[0], latent_dim[1]]
         sample = sample.permute(1, 0, 2) # [bn, 1, 256]
         sample = self.latent_pre(sample)
+        if self.frame_count_cond:
+            if frame_count is None:
+                raise ValueError("frame_count_cond=True but no frame_count was passed to the denoiser")
+            fc = torch.as_tensor(frame_count, device=sample.device).reshape(-1).float()
+            if fc.numel() != sample.shape[1]:
+                raise ValueError(f"frame_count has {fc.numel()} entries but the batch has {sample.shape[1]}")
+            sample = sample + self.frame_count_embedding(self.frame_count_proj(fc).to(dtype=sample.dtype)).unsqueeze(0)
 
 
         # 0. check lengths for no vae (diffusion only)
@@ -206,6 +240,11 @@ class UmfDenoiser(nn.Module):
             xseq = torch.cat((emb_latent, sample), axis=0)
 
             xseq = self.query_pos(xseq)
+            if self.scene_xattn:
+                if scene_z is None:
+                    raise ValueError("scene_xattn=True but no scene_z was passed to the denoiser")
+                n_emb = emb_latent.shape[0]
+                xseq = torch.cat((xseq[:n_emb], xseq[n_emb:] + self.scene_read(xseq[n_emb:], scene_z)), 0)
             tokens = self.encoder(xseq, controlnet_residuals=controlnet_residuals)
 
             if self.is_controlnet:
@@ -246,6 +285,16 @@ class UmfDenoiser(nn.Module):
             sample = self.latent_post(sample)
 
         return (sample, )
+
+    def scene_memory(self, scene_z):  # [B, n, T, zd] -> [n*T, B, sd], T <= 16
+        B, n, T, _ = scene_z.shape
+        h = self.scene_in(scene_z.to(self.scene_in.weight.dtype)) + self.scene_idx[:T]
+        h = self.scene_norm(self.scene_enc(h.reshape(B * n, T, -1)))
+        return h.reshape(B, n * T, -1).permute(1, 0, 2)
+
+    def scene_read(self, q, scene_z):  # q [tokens, B, hidden] -> residual of the same shape
+        mem = self.scene_memory(scene_z)
+        return self.scene_attn(self.scene_qnorm(q), mem, mem, need_weights=False)[0]
 
 
 class EmbedAction(nn.Module):

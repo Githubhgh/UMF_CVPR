@@ -9,6 +9,9 @@
     <a href="https://githubhgh.github.io/umf/">
       <img src="https://img.shields.io/badge/Project-Page-green.svg" alt="Project Page">
     </a>
+    <a href="https://huggingface.co/spaces/hgh1024/UMF-demo">
+      <img src="https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Demo-yellow.svg" alt="Hugging Face Demo">
+    </a>
     <a href="LICENSE">
       <img src="https://img.shields.io/badge/License-CC--BY--NC--4.0-lightgrey.svg" alt="CC BY-NC 4.0 License">
     </a>
@@ -23,6 +26,8 @@
     </a>
   </p>
 
+  <p>🤗 <strong>Try it online:</strong> <a href="https://huggingface.co/spaces/hgh1024/UMF-demo">Hugging Face demo</a> (text → motion for 1–5 people, UMF+ / UMF+ Memory)</p>
+
   <br>
   <img src="assets/UMF.png" alt="UMF Overview" width="850">
 </div>
@@ -32,6 +37,15 @@
 ## 📌 Abstract
 
 > *Generative models excel at motion synthesis for a fixed number of agents but struggle to generalize with variable agents. Based on limited, domain-specific data, existing methods employ autoregressive models to generate motion recursively, which suffer from inefficiency and error accumulation. We propose **Unified Motion Flow (UMF)**, which consists of **Pyramid Motion Flow (P-Flow)** and **Semi-Noise Motion Flow (S-Flow)**. UMF decomposes the number-free motion generation into a single-pass motion prior generation stage and multi-pass reaction generation stages. Specifically, UMF utilizes a unified latent space to bridge the distribution gap between heterogeneous motion datasets, enabling effective unified training. For motion prior generation, P-Flow operates on hierarchical resolutions conditioned on different noise levels, thereby mitigating computational overheads. For reaction generation, S-Flow learns a joint probabilistic path that adaptively performs reaction transformation and context reconstruction, alleviating error accumulation. Extensive results and user studies demonstrate UMF's effectiveness as a generalist model for multi-person motion generation from text.*
+
+---
+
+## 🆕 UMF+ and UMF+ Memory
+
+- **UMF+** (`config_pflow_plus.yaml`, `config_sflow_plus.yaml`): UMF with a motion-length condition and global context mixing, trained without burn-out.
+- **UMF+ Memory** (`config_pflow_plus.yaml`, `config_sflow_plus_memory.yaml`): UMF+ with a scene memory of the previously generated persons.
+
+Both are trained with the same three-stage pipeline (Section 3); checkpoints are listed in Section 2. See Section 5 for multi-person generation and rendering, or try both models in the [🤗 Hugging Face demo](https://huggingface.co/spaces/hgh1024/UMF-demo).
 
 ---
 
@@ -112,11 +126,13 @@ Expected directory structure:
 
 ### Pretrained Checkpoints
 
-| Checkpoint | Location | Download |
-|------------|----------|----------|
-| Evaluation (`interclip.ckpt`) | `./eval_model/interclip.ckpt` | [InterHuman Source](https://github.com/tr3e/InterGen) |
-| UMF | update path in config | [Google Drive](https://drive.google.com/file/d/1jmGD3wvXcig43uyV63BeqZPjFxd3uBV-/view?usp=drive_link) |
-| VAE | update path in config | [Google Drive](https://drive.google.com/file/d/14OCETIMfrZf-ZCPTq4xWMhNK5w7dY7Eu/view?usp=sharing) |
+| Checkpoint | Used as | Download |
+|------------|---------|----------|
+| Evaluator (`interclip.ckpt`) | `./eval_model/interclip.ckpt` | [InterHuman Source](https://github.com/tr3e/InterGen) |
+| VAE | `TRAIN.PRETRAINED_VAE` | [Google Drive](https://drive.google.com/file/d/14OCETIMfrZf-ZCPTq4xWMhNK5w7dY7Eu/view?usp=sharing) |
+| P-Flow | `TRAIN.PRETRAINED_INDI` | [Google Drive](https://drive.google.com/file/d/11Cjt7AVgMQH2HPSkAqskmVqE9TaZaJBg/view?usp=sharing) |
+| UMF+ | `TEST.CHECKPOINTS` / `--ckpt` | [Google Drive](https://drive.google.com/file/d/1Qvjifl-BButl6E8gr9u57qXTvddX1SSv/view?usp=sharing) |
+| UMF+ Memory | `TEST.CHECKPOINTS` / `--ckpt` | [Google Drive](https://drive.google.com/file/d/1EqOszk8EXg15B_A-zGXRH4kboelqFIaM/view?usp=sharing) |
 
 ### Configuration Verification
 
@@ -212,6 +228,62 @@ python test.py --cfg configs/config_pflow.yaml --cfg_assets configs/assets.yaml
 # Stage 3
 python test.py --cfg configs/config_sflow.yaml --cfg_assets configs/assets.yaml
 ```
+
+---
+
+## 🎬 5. Multi-person Generation and Rendering
+
+No installation needed to try it: [🤗 Hugging Face demo](https://huggingface.co/spaces/hgh1024/UMF-demo) (both models, three text modes, in-browser viewer, `.npz` download).
+
+### Generate
+
+```bash
+python multi_person.py --cfg configs/config_sflow_plus.yaml --cfg_assets configs/assets.yaml \
+    --ckpt <umf_plus_sflow.ckpt> --text "five people walk forward together side by side." --n 5 \
+    --auto_rewrite --length 240 --seed 0 --out results/walk_5.npy
+```
+
+| Argument | Meaning |
+|---|---|
+| `--cfg`, `--ckpt` | `config_sflow_plus.yaml` + UMF+, or `config_sflow_plus_memory.yaml` + UMF+ Memory |
+| `--n` | number of persons (we test 3–5) |
+| `--length` | frames at 30 fps, at most 299 (240 = 8 s) |
+| `--seed` | random seed; try a few seeds per prompt |
+| `--out` | output `.npy`, joint positions `[n, length, 22, 3]` in metres, y up |
+
+Person 1 comes from the P-Flow; every later person comes from the S-Flow conditioned on all persons generated so far. No layout or collision handling is applied.
+
+### Three text modes
+
+1. **Single text** — one group sentence for every person (the paper setting):
+
+   ```bash
+   --text "five people walk forward together side by side." --n 5
+   ```
+
+2. **Automatic rewrite** (`--auto_rewrite`, recommended for UMF+) — the sentence must read `<number> people <action>`. Person 1 gets
+   `two people <action>`, every later person `the first person and the second person <action>`, which matches the two-person
+   training captions:
+
+   ```bash
+   --text "five people walk forward together side by side." --n 5 --auto_rewrite
+   ```
+
+3. **AI rewrite** (`--texts_file prompts/walk_5.txt`) — one sentence per person (one per line), e.g. written by an LLM in the
+   two-person caption style; see `prompts/walk_5.txt`.
+
+### Render
+
+```bash
+python render_stick.py results/walk_5.npy results/walk_5.mp4 --fps 30
+```
+
+Stick figures, one colour per person, H.264 MP4 (needs `imageio-ffmpeg`). The camera follows the group centre; add
+`--fixed_camera` to keep it still, which shows how far people travel or drift.
+
+### Tips
+
+Short InterHuman-style prompts (lower case, one group action, e.g. walking side by side, dancing in a circle, hugging) work best; try a few seeds.
 
 ---
 

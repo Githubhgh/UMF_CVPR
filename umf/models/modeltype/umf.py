@@ -1,11 +1,12 @@
 import os
+import re
 import numpy as np
 import torch
 from torch.optim import AdamW
 from torchmetrics import MetricCollection
 import time
 from umf.config import instantiate_from_config
-from omegaconf import ListConfig
+from omegaconf import ListConfig, open_dict
 from umf.models.architectures import (
     t2m_motionenc,
     t2m_textenc,
@@ -86,6 +87,10 @@ class UMF(BaseModel):
         self.burn_out_freeze_t2m_expert = bool(
             getattr(burn_out_cfg, "FREEZE_T2M_EXPERT", True)
         )
+        self.react_context_threshold = float(cfg.TRAIN.get("REACT_CONTEXT_THRESHOLD", 0.5))
+        self.react_context_global = float(cfg.TRAIN.get("REACT_CONTEXT_GLOBAL", 0.0))
+        self.react_context_global_r = float(cfg.TRAIN.get("REACT_CONTEXT_GLOBAL_R", 2.0))
+        self.scene_frame_move = bool(cfg.TRAIN.get("SCENE_FRAME_MOVE", False))
         self.condition = 'text'
         self.is_vae = cfg.model.vae
         self.predict_epsilon = cfg.TRAIN.ABLATION.PREDICT_EPSILON
@@ -166,6 +171,18 @@ class UMF(BaseModel):
         if self.vae_type != "no":
             self.vae = instantiate_from_config(cfg.model.motion_vae)
 
+        # UMF+ Memory: set self._scene_z [B, n, 16, 64] before S-Flow sampling
+        self.frame_count_cond = bool(cfg.model.get('frame_count_cond', False))
+        self.scene_xattn = bool(cfg.model.get('scene_xattn', False))
+        self._scene_z = None
+        with open_dict(cfg.model):
+            if self.frame_count_cond:
+                cfg.model.react_denoiser.params.frame_count_cond = True
+                cfg.model.denoiser.params.frame_count_cond = True
+            if self.scene_xattn:
+                cfg.model.react_denoiser.params.scene_xattn = True
+        if self.scene_frame_move:
+            assert self.scene_xattn and self.react_context_global > 0, 'SCENE_FRAME_MOVE needs model.scene_xattn and REACT_CONTEXT_GLOBAL > 0'
         self.reac_denoiser = instantiate_from_config(cfg.model.react_denoiser)
         self.indi_denoiser = instantiate_from_config(cfg.model.denoiser)
 
@@ -407,7 +424,13 @@ class UMF(BaseModel):
         return noise
 
     
-    def fm_reverse(self, encoder_hidden_states, egomotion, hint=None, lengths=None, dataset_type='t2m'):
+    def _cfg_frame_count(self, frame_count):
+        if frame_count is None:
+            return None
+        fc = torch.as_tensor(frame_count).reshape(-1)
+        return torch.cat([fc, fc]) if self.do_classifier_free_guidance else fc
+
+    def fm_reverse(self, encoder_hidden_states, egomotion, hint=None, lengths=None, dataset_type='t2m', frame_count=None):
         bsz = encoder_hidden_states.shape[0]
         if self.do_classifier_free_guidance:
             bsz = bsz // 2
@@ -430,9 +453,9 @@ class UMF(BaseModel):
 
         def wrapped_ode_fn(t, y):
             if egomotion is None:
-                return ode_now(y, t, encoder_hidden_states, sample_kwargs.get("cfg_scale", self.guidance_scale), dataset_type=dataset_type)
+                return ode_now(y, t, encoder_hidden_states, sample_kwargs.get("cfg_scale", self.guidance_scale), dataset_type=dataset_type, frame_count=frame_count)
             else:
-                return ode_now(y, t, encoder_hidden_states, sample_kwargs.get("cfg_scale", self.guidance_scale))
+                return ode_now(y, t, encoder_hidden_states, sample_kwargs.get("cfg_scale", self.guidance_scale), frame_count=frame_count)
 
         num_steps = [10 // self.num_stages] * self.num_stages   #[10] * self.num_stages
         for stage_idx in range(self.num_stages):
@@ -476,20 +499,27 @@ class UMF(BaseModel):
     
     
 
-    def ode_fn(self, latent_model_input, t, encoder_hidden_states, cfg_scale):
+    def ode_fn(self, latent_model_input, t, encoder_hidden_states, cfg_scale, frame_count=None):
         latent = (torch.cat([latent_model_input] * 2) if self.do_classifier_free_guidance else latent_model_input)
         t = t
+        scene_z = None
+        if self.scene_xattn:
+            if self._scene_z is None:
+                raise ValueError("scene_xattn: set model._scene_z (previous persons) before S-Flow sampling")
+            scene_z = torch.cat([self._scene_z] * 2) if self.do_classifier_free_guidance else self._scene_z
         model_uc, model_c = self.reac_denoiser(
             sample=latent,
             timestep=t,
             timestep_cond=None,
-            encoder_hidden_states=encoder_hidden_states)[0].chunk(2)
+            encoder_hidden_states=encoder_hidden_states,
+            frame_count=self._cfg_frame_count(frame_count),
+            scene_z=scene_z)[0].chunk(2)
         model_output = model_uc + cfg_scale * (model_c - model_uc)
 
 
         return model_output
     
-    def ode_fn_indi(self, latent_model_input, t, encoder_hidden_states, cfg_scale, dataset_type='t2m'):
+    def ode_fn_indi(self, latent_model_input, t, encoder_hidden_states, cfg_scale, dataset_type='t2m', frame_count=None):
         latent = (torch.cat([latent_model_input] * 2) if self.do_classifier_free_guidance else latent_model_input)
         t = self.rescale_timesteps(t, self.test_stage_idx)
         model_uc, model_c = self.indi_denoiser(
@@ -497,7 +527,8 @@ class UMF(BaseModel):
             timestep=t,
             timestep_cond=None,
             encoder_hidden_states=encoder_hidden_states,
-            dataset_type=dataset_type)[0].chunk(2)
+            dataset_type=dataset_type,
+            frame_count=self._cfg_frame_count(frame_count))[0].chunk(2)
         model_output = model_uc + cfg_scale * (model_c - model_uc)
 
         return model_output
@@ -676,7 +707,8 @@ class UMF(BaseModel):
                 timestep=timesteps,
                 timestep_cond=timestep_cond,
                 encoder_hidden_states=encoder_hidden_states,
-                dataset_type=dataset_type)[0]
+                dataset_type=dataset_type,
+                frame_count=lengths if self.frame_count_cond else None)[0]
         
         
         
@@ -966,6 +998,7 @@ class UMF(BaseModel):
         noise_pred_indi,
         sampling_noise,
         cond_emb_react,
+        z_indi=None,
     ):
         zero_noise = torch.zeros_like(noise_indi)
         zero_pred = torch.zeros_like(noise_pred_indi)
@@ -977,9 +1010,13 @@ class UMF(BaseModel):
         z_indi_second, _ = self.vae.encode(feats_ref[..., 262:], lengths)
         z_indi_context = (
             noise_indi + sampling_noise
-            if np.random.rand(1) > 0.5
+            if np.random.rand(1) > self.react_context_threshold
             else noise_pred_indi + sampling_noise
         )
+
+        z_memory = z_indi
+        if self.react_context_global > 0:
+            z_indi_context, z_indi_second, z_memory = self._global_context(feats_ref, lengths, z_indi_context, z_indi_second, z_indi)
 
         z_indi_input = self._get_motion_context([z_indi_context])
         noisy_latents_pad, noise_pad, timesteps_pad = self.fm_add_noise_from_guassian(
@@ -996,8 +1033,65 @@ class UMF(BaseModel):
             timestep=timesteps_pad,
             timestep_cond=None,
             encoder_hidden_states=cond_emb_react,
+            frame_count=lengths if self.frame_count_cond else None,
+            scene_z=z_memory.detach()[:, None] if self.scene_xattn else None,
         )[0]
         return noise, noise_pred, react_loss_active
+
+    @staticmethod
+    def global_move(F, yaw, tx, tz):
+        # F: raw features [B, T, 262]; yaw rotates positions and velocities, (tx, tz) translates positions
+        c, s = torch.cos(yaw)[:, None, None], torch.sin(yaw)[:, None, None]; out = F.clone()
+        for sl, tr in ((slice(0, 66), True), (slice(66, 132), False)):
+            src = F[..., sl].reshape(*F.shape[:2], 22, 3); o = src.clone(); x, z = src[..., 0], src[..., 2]
+            o[..., 0] = c * x + s * z + (tx[:, None, None] if tr else 0); o[..., 2] = -s * x + c * z + (tz[:, None, None] if tr else 0)
+            out[..., sl] = o.reshape(*F.shape[:2], 66)
+        return out
+
+    def _global_context(self, feats_ref, lengths, z_ctx, z_tgt, z_a):
+        B = feats_ref.shape[0]; sel = torch.rand(B) < self.react_context_global
+        if not bool(sel.any()): return z_ctx, z_tgt, z_a
+        idx = sel.nonzero()[:, 0].tolist(); dev = feats_ref.device; n = len(idx)
+        raw = self.normalizer_ih.backward(feats_ref[idx].float().reshape(n, -1, 2, 262))
+        yaw = torch.rand(n, device=dev) * 2 * math.pi; r = self.react_context_global_r * torch.rand(n, device=dev).sqrt()
+        a = torch.rand(n, device=dev) * 2 * math.pi; tx, tz = r * torch.sin(a), r * torch.cos(a)
+        lens = [lengths[i] for i in idx]
+        with torch.no_grad():
+            z1 = self.vae.encode(self.normalizer_ih.forward(self.global_move(raw[:, :, 0], yaw, tx, tz)).to(feats_ref.dtype), lens)[0]
+            z2 = self.vae.encode(self.normalizer_ih.forward(self.global_move(raw[:, :, 1], yaw, tx, tz)).to(feats_ref.dtype), lens)[0]
+        z_ctx = z_ctx.clone(); z_tgt = z_tgt.clone(); z_tgt[idx] = z2.to(z_tgt.dtype)
+        if self.scene_frame_move: z_ctx[idx] = z_a[idx].to(z_ctx.dtype)
+        else: z_ctx[idx] = z1.to(z_ctx.dtype)
+        z_a = z_a.clone(); z_a[idx] = z1.to(z_a.dtype)
+        return z_ctx, z_tgt, z_a
+
+    @torch.no_grad()
+    def sample_group(self, text, n_persons, length, auto_rewrite=False, texts=None):
+        """Returns one latent [1, 16, 64] per person. texts: one prompt per person; auto_rewrite: see README."""
+        D = self.latent_dim[-1]; fc = {'frame_count': [length]} if self.frame_count_cond else {}
+
+        def enc(t):
+            tx = self._apply_cfg_tokens([t]); te = self.text_encoder(tx, dataset_type='ih')
+            te = self._append_dataset_embedding(te, torch.ones(1, dtype=torch.long, device=te.device))
+            return te, self.text_encoder_react(tx)
+
+        if texts is not None:
+            if len(texts) != n_persons: raise ValueError(f'texts has {len(texts)} sentences for {n_persons} persons')
+            te, _ = enc(texts[0]); ters = [enc(t)[1] for t in texts[1:]]
+        elif auto_rewrite:
+            m = re.match(r'^\s*(?:\w+) people (.*)$', text)
+            if m is None: raise ValueError("auto_rewrite expects '<n> people <verb phrase>'")
+            te, _ = enc('two people ' + m.group(1)); ters = [enc('the first person and the second person ' + m.group(1))[1]] * (n_persons - 1)
+        else:
+            te, ter = enc(text); ters = [ter] * (n_persons - 1)
+        zs = [self.fm_reverse(te, None, None, [length + 1], dataset_type='ih', **fc)]
+        for ter in ters:
+            ctx = self._get_motion_context(zs, type_context='mean')
+            pad = torch.randn((1, self.latent_dim[0], D), device=ctx.device)
+            if self.scene_xattn: self._scene_z = torch.stack(zs, 1)
+            zs.append(self.fm_reverse(ter, torch.cat([pad, ctx], -1), None, [length + 1], **fc)[..., D:])
+        self._scene_z = None
+        return zs
 
 
     def train_diffusion_forward(self, batch):
@@ -1023,6 +1117,7 @@ class UMF(BaseModel):
             noise_pred_indi,
             sampling_noise,
             cond_emb_react,
+            z_indi=z_indi,
         )
 
         if self.cfg.LOSS.LAMBDA_PRIOR != 0.0:
@@ -1143,7 +1238,8 @@ class UMF(BaseModel):
             batch_size = len(texts) // 2 if self.do_classifier_free_guidance else len(texts)
             dataset_labels = torch.zeros(batch_size, dtype=torch.long, device=text_emb.device)
             text_emb = self._append_dataset_embedding(text_emb, dataset_labels)
-            z = self.fm_reverse(text_emb, None, None, lengths, dataset_type='t2m')
+            z = self.fm_reverse(text_emb, None, None, lengths, dataset_type='t2m',
+                                frame_count=[int(i) for i in batch["length"]] if self.frame_count_cond else None)
 
 
         elif self.stage in ['vae']:
@@ -1292,7 +1388,8 @@ class UMF(BaseModel):
             text_emb = self._append_dataset_embedding(text_emb, dataset_labels)
             if hasattr(self, 'react_training') and self.react_training:
                 text_emb_react = self.text_encoder_react(texts)
-            z1 = self.fm_reverse(text_emb, None, None, lengths, dataset_type='ih')
+            frame_count = [int(i) for i in batch["length"]] if self.frame_count_cond else None
+            z1 = self.fm_reverse(text_emb, None, None, lengths, dataset_type='ih', frame_count=frame_count)
 
 
             if not self.react_training:
@@ -1306,7 +1403,9 @@ class UMF(BaseModel):
                     dtype=torch.float,
                     )
                 z_indi_pad = torch.cat([pad_input, z_indi1_input], dim=-1)
-                z_indi2 = self.fm_reverse(text_emb_react, z_indi_pad, None, lengths)
+                if self.scene_xattn: self._scene_z = z1[:, None]
+                z_indi2 = self.fm_reverse(text_emb_react, z_indi_pad, None, lengths, frame_count=frame_count)
+                self._scene_z = None
                 z2 = z_indi2[..., self.latent_dim[-1]:]
 
         elif self.stage in ['vae']:
